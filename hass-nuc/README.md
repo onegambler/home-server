@@ -54,8 +54,23 @@ user's home directory, then starts Dockhand as a separate Compose project in
 script prompts for the `gh auth login` browser/device flow. Run it from an
 interactive terminal. GitHub CLI credentials persist for the admin user so
 future script runs can update the checkout. The repository is mounted at
-`/app/infra` and the Dockhand UI is served on the reserved host address at port
-`3002`.
+`/app/infra`.
+
+On first setup, Dockhand listens on loopback only. Enable authentication and
+create an admin user in its UI, then create an API token in your profile. The
+script uses that token to ensure the local socket environment exists and to
+register a `Downloader` Hawser Standard environment. It prompts for the
+downloader's LAN address. After successful API configuration, the UI is exposed
+at `http://192.168.1.70:3002`.
+
+For a new Downloader environment, the script saves its Hawser token at
+`/etc/hass-nuc/downloader-hawser-token`; configure the downloader agent with
+that token and `AGENT_NAME=Downloader`. If Dockhand already has a Downloader
+Hawser environment, the script preserves its existing token, which it cannot
+read back; keep using the token already configured on the downloader. The Hass
+setup does not install or change Hawser on the downloader. Restrict its port
+2376 to connections from this host. Back up the Hawser token with the other
+migration secrets.
 
 Dockhand requires read/write access to the Docker socket, which grants broad
 control over the host. Its state is stored in `/opt/conf/dockhand`; back that
