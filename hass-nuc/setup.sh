@@ -14,7 +14,10 @@ STATIC_IP="192.168.1.70/24"
 GATEWAY="192.168.1.1"
 DNS="192.168.1.229"
 
-INTERFACE="eno1"
+TIMEZONE="Europe/Madrid"
+HOMELAB_REPO="onegambler/homelab-infra"
+DOCKHAND_IMAGE="fnsys/dockhand:latest"
+DOCKHAND_PORT="3002"
 
 ############################################
 # HELPERS
@@ -34,17 +37,148 @@ require_root() {
   fi
 }
 
+require_debian_13() {
+  if [[ ! -r /etc/os-release ]]; then
+    echo "Cannot identify operating system"
+    exit 1
+  fi
+
+  . /etc/os-release
+  if [[ "${ID:-}" != debian || "${VERSION_ID:-}" != 13 ]]; then
+    echo "This setup supports Debian 13 only (detected ${PRETTY_NAME:-unknown})"
+    exit 1
+  fi
+}
+
+require_existing_ssh_key() {
+  local authorized_keys="${USER_HOME}/.ssh/authorized_keys"
+  if [[ ! -s "${authorized_keys}" ]]; then
+    echo "Install an SSH public key in ${authorized_keys} before hardening SSH"
+    exit 1
+  fi
+}
+
+run_as_user() {
+  runuser -u "${USERNAME}" -- env HOME="${USER_HOME}" "$@"
+}
+
+ensure_github_login() {
+  if ! run_as_user gh auth status --hostname github.com >/dev/null 2>&1; then
+    if [[ ! -t 0 || ! -t 1 ]]; then
+      echo "GitHub CLI is not authenticated for ${USERNAME}, and this script has no interactive terminal."
+      echo "Run: sudo -u ${USERNAME} gh auth login --hostname github.com --git-protocol https --web --scopes repo"
+      return 1
+    fi
+
+    log "Sign in to GitHub as ${USERNAME}"
+    run_as_user gh auth login --hostname github.com --git-protocol https --web --scopes repo
+  fi
+
+  run_as_user gh auth status --hostname github.com >/dev/null
+  run_as_user gh auth setup-git --hostname github.com
+}
+
+ensure_homelab_checkout() {
+  local origin
+
+  if [[ ! -e "${HOMELAB_REPO_DIR}" ]]; then
+    log "Cloning ${HOMELAB_REPO}"
+    if ! run_as_user git clone "https://github.com/${HOMELAB_REPO}.git" "${HOMELAB_REPO_DIR}"; then
+      echo "Could not clone ${HOMELAB_REPO}; verify GitHub access for ${USERNAME}."
+      echo "For a private repository, run: sudo -u ${USERNAME} gh auth refresh --hostname github.com --scopes repo"
+      return 1
+    fi
+    return
+  fi
+
+  if [[ ! -d "${HOMELAB_REPO_DIR}/.git" ]]; then
+    echo "${HOMELAB_REPO_DIR} exists but is not a Git checkout; leaving it untouched."
+    return 1
+  fi
+
+  origin="$(run_as_user git -C "${HOMELAB_REPO_DIR}" remote get-url origin)"
+  case "${origin%.git}" in
+    "https://github.com/${HOMELAB_REPO}"|"git@github.com:${HOMELAB_REPO}"|"ssh://git@github.com/${HOMELAB_REPO}") ;;
+    *)
+      echo "${HOMELAB_REPO_DIR} has unexpected origin ${origin}; leaving it untouched."
+      return 1
+      ;;
+  esac
+
+  if [[ -n "$(run_as_user git -C "${HOMELAB_REPO_DIR}" status --porcelain)" ]]; then
+    echo "${HOMELAB_REPO_DIR} has local changes; commit or stash them before updating."
+    return 1
+  fi
+
+  log "Updating ${HOMELAB_REPO} checkout"
+  run_as_user git -C "${HOMELAB_REPO_DIR}" pull --ff-only
+}
+
+deploy_dockhand() {
+  local compose_file="/opt/dockhand/compose.yaml"
+  local managed_marker="# Managed by hass-nuc/setup.sh"
+
+  if ! ip -o -4 addr show | awk '{ split($4, address, "/"); print address[1] }' | grep -Fxq "${STATIC_IP%/*}"; then
+    echo "${STATIC_IP%/*} is not assigned to this host. Configure its DHCP reservation or static address before starting Dockhand."
+    return 1
+  fi
+
+  mkdir -p /opt/dockhand /opt/conf/dockhand
+  if [[ -e "${compose_file}" ]] && [[ "$(head -n 1 "${compose_file}")" != "${managed_marker}" ]]; then
+    echo "${compose_file} already exists and is not managed by this script; leaving it untouched."
+    return 1
+  fi
+
+  cat >"${compose_file}" <<EOF
+${managed_marker}
+services:
+  dockhand:
+    image: ${DOCKHAND_IMAGE}
+    container_name: dockhand
+    restart: unless-stopped
+    environment:
+      FEAT_API_DOCS: "true"
+    ports:
+      - "${STATIC_IP%/*}:${DOCKHAND_PORT}:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/conf/dockhand:/app/data
+      - ${HOMELAB_REPO_DIR}:/app/infra
+EOF
+
+  docker compose --project-name dockhand --file "${compose_file}" config --quiet
+  docker compose --project-name dockhand --file "${compose_file}" pull
+  docker compose --project-name dockhand --file "${compose_file}" up -d
+
+  if [[ "$(docker inspect --format '{{.State.Status}}' dockhand)" != running ]]; then
+    echo "Dockhand container did not reach running state. Inspect with: docker compose -f ${compose_file} logs"
+    return 1
+  fi
+}
+
 ############################################
 # START
 ############################################
 
 require_root
+require_debian_13
+
+if ! id "${USERNAME}" >/dev/null 2>&1; then
+  echo "Target user does not exist: ${USERNAME}"
+  exit 1
+fi
+
+USER_HOME="$(getent passwd "${USERNAME}" | cut -d: -f6)"
+if [[ -z "${USER_HOME}" || "${USER_HOME}" != /* ]]; then
+  echo "Could not determine an absolute home directory for ${USERNAME}"
+  exit 1
+fi
+HOMELAB_REPO_DIR="${USER_HOME}/homelab-infra"
 
 log "Updating system"
 
 apt update
 apt upgrade -y
-apt autoremove -y
 
 ############################################
 # BASE PACKAGES
@@ -55,10 +189,9 @@ log "Installing base packages"
 apt install -y \
   ca-certificates \
   curl \
+  gh \
   gnupg \
-  lsb-release \
   ufw \
-  fail2ban \
   jq \
   git \
   vim \
@@ -69,21 +202,29 @@ apt install -y \
   unzip \
   wget
 
+timedatectl set-timezone "${TIMEZONE}"
+
+SSH_SERVER_PRESENT=0
+if command -v sshd >/dev/null 2>&1 && systemctl list-unit-files ssh.service --no-legend | grep -q '^ssh\.service'; then
+  SSH_SERVER_PRESENT=1
+fi
+
 ############################################
 # SSH HARDENING
 ############################################
 
-log "Hardening SSH"
+if (( SSH_SERVER_PRESENT )); then
+  log "Hardening existing SSH server"
+  require_existing_ssh_key
 
-mkdir -p /etc/ssh/sshd_config.d
+  mkdir -p /etc/ssh/sshd_config.d
 
-cat >/etc/ssh/sshd_config.d/99-custom.conf <<EOF
+  cat >/etc/ssh/sshd_config.d/99-custom.conf <<EOF
 Port ${SSH_PORT}
 
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
 
 PubkeyAuthentication yes
 UsePAM yes
@@ -95,29 +236,31 @@ ClientAliveInterval 300
 ClientAliveCountMax 2
 EOF
 
-sshd -t
-systemctl restart ssh
+  sshd -t
+  systemctl enable --now ssh
+  systemctl restart ssh
+else
+  log "SSH server not installed; skipping SSH hardening"
+fi
 
 ############################################
 # FIREWALL
 ############################################
 
-log "Configuring firewall"
+log "Not enabling UFW"
 
-ufw default deny incoming
-ufw default allow outgoing
-
-ufw allow ${SSH_PORT}/tcp
-
-ufw --force enable
+# Docker-published ports can bypass normal UFW input rules. Configure and enable
+# a Docker-aware policy after reviewing the separately maintained Compose stack.
 
 ############################################
 # FAIL2BAN
 ############################################
 
-log "Configuring fail2ban"
+if (( SSH_SERVER_PRESENT )); then
+  log "Configuring fail2ban for SSH"
+  apt install -y fail2ban
 
-cat >/etc/fail2ban/jail.local <<EOF
+  cat >/etc/fail2ban/jail.local <<EOF
 [DEFAULT]
 bantime = 1h
 findtime = 10m
@@ -128,8 +271,10 @@ enabled = true
 port = ${SSH_PORT}
 EOF
 
-systemctl enable fail2ban
-systemctl restart fail2ban
+  systemctl enable --now fail2ban
+else
+  log "SSH server not installed; skipping fail2ban"
+fi
 
 ############################################
 # DOCKER
@@ -138,17 +283,18 @@ systemctl restart fail2ban
 log "Installing Docker"
 
 install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg \
+  | gpg --dearmor --yes -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
 
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
-  | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-
-chmod a+r /etc/apt/keyrings/docker.gpg
-
-echo \
-"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-https://download.docker.com/linux/ubuntu \
-$(. /etc/os-release && echo $VERSION_CODENAME) stable" \
-> /etc/apt/sources.list.d/docker.list
+cat >/etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/debian
+Suites: trixie
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
 
 apt update
 
@@ -159,9 +305,9 @@ apt install -y \
   docker-buildx-plugin \
   docker-compose-plugin
 
-systemctl enable docker
-systemctl start docker
+systemctl enable --now docker
 
+getent group docker >/dev/null || groupadd docker
 usermod -aG docker "${USERNAME}"
 
 ############################################
@@ -189,27 +335,24 @@ EOF
 systemctl restart docker
 
 ############################################
-# NETWORK (NETPLAN)
+# HOMELAB REPOSITORY AND DOCKHAND
 ############################################
 
-log "Configuring static network"
+log "Preparing GitHub access and homelab repository"
+ensure_github_login
+ensure_homelab_checkout
 
-cat >/etc/netplan/01-static.yaml <<EOF
-network:
-  version: 2
-  ethernets:
-    ${INTERFACE}:
-      dhcp4: false
-      addresses:
-        - ${STATIC_IP}
-      routes:
-        - to: default
-          via: ${GATEWAY}
-      nameservers:
-        addresses: [${DNS}]
-EOF
+log "Deploying Dockhand"
+deploy_dockhand
 
-netplan try
+############################################
+# NETWORK
+############################################
+
+log "Leaving network configuration unchanged"
+
+echo "Configure the host address, gateway, and DNS in Debian or reserve the address in your router."
+echo "Expected host address: ${STATIC_IP}, gateway: ${GATEWAY}, DNS: ${DNS}"
 
 ############################################
 # DISABLE SLEEP
@@ -225,7 +368,7 @@ systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
 log "Configuring aliases"
 
-ALIASES_FILE="/home/${USERNAME}/.bash_aliases"
+ALIASES_FILE="${USER_HOME}/.bash_aliases"
 
 touch "${ALIASES_FILE}"
 
@@ -287,7 +430,7 @@ alias di='docker images'
 alias dnet='docker network ls'
 alias dvol='docker volume ls'
 
-alias dprune='docker system prune -af --volumes'
+# Avoid prune commands that can delete persistent container volumes.
 
 ############################
 # DOCKER COMPOSE
@@ -345,7 +488,10 @@ log "Setup complete"
 
 echo
 echo "IMPORTANT:"
-echo "- SSH port: ${SSH_PORT}"
+echo "- If SSH was already installed, its port is ${SSH_PORT}"
+echo "- Dockhand: http://${STATIC_IP%/*}:${DOCKHAND_PORT}"
+echo "- UFW is not enabled; review Docker-published ports and apply a Docker-aware firewall policy"
+echo "- The docker group grants root-equivalent access to ${USERNAME}"
 echo "- Reboot recommended"
 echo "- Log out/in for docker group changes"
 echo "- Use: docker compose (not docker-compose)"
