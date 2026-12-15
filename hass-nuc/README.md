@@ -8,9 +8,10 @@ its environment file are maintained outside this repository.
 Use a fresh Debian 13 (Trixie) install, then:
 
 1. Create the normal admin user before running `setup.sh` with `sudo`. The
-   script does not install an SSH server. If one is already installed, add the
-   user's SSH public key first; the script switches it to port 2222 and disables
-   password login.
+   script does not install an SSH server. If one is already installed and the
+   user has an SSH public key in `~/.ssh/authorized_keys`, the script switches
+   it to port 2222 and disables password login. Without a key, SSH settings are
+   left unchanged, including password authentication.
 2. Set a DHCP reservation or configure the static address through the network
    manager selected during Debian installation. The script intentionally does
    not replace Debian's network configuration. The expected address settings

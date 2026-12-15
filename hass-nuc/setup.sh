@@ -56,8 +56,8 @@ require_debian_13() {
 require_existing_ssh_key() {
   local authorized_keys="${USER_HOME}/.ssh/authorized_keys"
   if [[ ! -s "${authorized_keys}" ]]; then
-    echo "Install an SSH public key in ${authorized_keys} before hardening SSH"
-    exit 1
+    echo "No SSH public key found in ${authorized_keys}; leaving SSH authentication unchanged"
+    return 1
   fi
 }
 
@@ -404,12 +404,12 @@ fi
 ############################################
 
 if (( SSH_SERVER_PRESENT )); then
-  log "Hardening existing SSH server"
-  require_existing_ssh_key
+  if require_existing_ssh_key; then
+    log "Hardening existing SSH server"
 
-  mkdir -p /etc/ssh/sshd_config.d
+    mkdir -p /etc/ssh/sshd_config.d
 
-  cat >/etc/ssh/sshd_config.d/99-custom.conf <<EOF
+    cat >/etc/ssh/sshd_config.d/99-custom.conf <<EOF
 Port ${SSH_PORT}
 
 PermitRootLogin no
@@ -426,9 +426,12 @@ ClientAliveInterval 300
 ClientAliveCountMax 2
 EOF
 
-  sshd -t
-  systemctl enable --now ssh
-  systemctl restart ssh
+    sshd -t
+    systemctl enable --now ssh
+    systemctl restart ssh
+  else
+    log "Skipping SSH hardening; password authentication remains enabled"
+  fi
 else
   log "SSH server not installed; skipping SSH hardening"
 fi
